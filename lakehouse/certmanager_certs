@@ -14,17 +14,25 @@ object count. Those roll-ups do not alert on object health - the per-object
 services do that, so a broken certificate is not notified twice. They exist so a
 failed kubectl query is always visible on a service that never disappears.
 
-cert-manager renews a Certificate at spec.renewBefore, which defaults to a third
-of the certificate's lifetime - 30 days before expiry for a 90 day Let's Encrypt
-cert. The expiry thresholds below therefore only fire well after an automatic
-renewal should already have happened, so an alert here means renewal is stuck,
-not that the certificate is merely getting old.
+cert-manager starts renewing a Certificate at spec.renewBefore, which defaults
+to a third of its lifetime - 30 days before expiry for a 90 day Let's Encrypt
+cert. The expiry thresholds are therefore set relative to that lead time, so
+they only fire once an automatic renewal should already have happened: an alert
+here means renewal is stuck, not that the certificate is merely getting old.
+
+The lead time is read from status.renewalTime (which reflects renewBefore),
+falling back to a third of notAfter - notBefore, and finally to the fixed
+WARN_DAYS/CRIT_DAYS. Those fixed values also act as a ceiling, so a 90 day cert
+behaves exactly as before while a 7 or 30 day cert no longer alerts permanently.
 
 Status mapping:
   0 (OK)      - object is Ready, and for Certificates not close to expiring
-  1 (WARN)    - Certificate expires within WARN_DAYS, or its renewal is overdue
-  2 (CRIT)    - Ready=False on any kind, or a Certificate expired/expiring within CRIT_DAYS
+  1 (WARN)    - Certificate is near expiry, its renewal is overdue, or Ready=Unknown
+  2 (CRIT)    - Ready=False on any kind, or a Certificate expired/critically near expiry
   3 (UNKNOWN) - kubectl/parse error, or a Ready Certificate with no usable notAfter
+
+A Certificate that is not Ready reports the worse of its readiness state and its
+expiry state, so an expired certificate is CRIT even while Ready is merely Unknown.
 """
 
 import json
@@ -40,8 +48,21 @@ CERTIFICATES = "certificates.cert-manager.io"
 ISSUERS = "issuers.cert-manager.io"
 CLUSTERISSUERS = "clusterissuers.cert-manager.io"
 
+# Ceilings for the expiry thresholds, and the values used when a certificate's
+# renewal lead time cannot be determined.
 WARN_DAYS = 14
 CRIT_DAYS = 7
+
+# Where, as a fraction of the renewal lead time, the expiry alerts start. Both
+# sit below 1.0 so they fire only after renewal should have begun. At 0.5/0.25
+# a default 90 day cert (30 day lead) is capped to the 14/7 day ceilings above.
+WARN_LEAD_FRACTION = 0.5
+CRIT_LEAD_FRACTION = 0.25
+
+# cert-manager's default: renew when a third of the lifetime remains.
+DEFAULT_RENEW_FRACTION = 1 / 3
+
+STATE_LABELS = {0: "OK", 1: "WARN", 2: "CRIT", 3: "UNKNOWN"}
 
 # status.renewalTime is when cert-manager schedules renewal to *start*, not a
 # deadline for it to have finished. Issuance takes time (ACME especially), so
@@ -98,7 +119,10 @@ def kubectl_json(
     except OSError as exc:
         return None, f"failed to execute kubectl - {exc}"
     except subprocess.TimeoutExpired:
-        return None, f"kubectl timed out ({TOTAL_TIMEOUT_SECONDS}s shared budget)"
+        return None, (
+            f"kubectl timed out after {remaining:.1f}s "
+            f"(of {TOTAL_TIMEOUT_SECONDS}s shared budget)"
+        )
 
     if result.returncode != 0:
         stderr = clean(result.stderr)
@@ -212,7 +236,7 @@ def ready_condition(obj: dict) -> dict:
     return condition
 
 
-def ready_state(condition: dict) -> tuple[str, str]:
+def ready_state(condition: dict) -> int:
     """
     CheckMK state for a condition that is not Ready=True. Unknown - which
     covers a stale condition the controller has not reconciled yet - is
@@ -220,8 +244,39 @@ def ready_state(condition: dict) -> tuple[str, str]:
     warns. An explicit Ready=False is a real failure and stays critical.
     """
     if condition.get("status") == "Unknown":
-        return "1", "WARN"
-    return "2", "CRIT"
+        return 1
+    return 2
+
+
+def renewal_lead_days(
+    not_after: datetime, not_before: datetime | None, renewal_time: datetime | None
+) -> float | None:
+    """
+    How many days before expiry cert-manager starts renewing, or None if it
+    cannot be worked out. status.renewalTime is preferred because it already
+    reflects a custom spec.renewBefore.
+    """
+    if renewal_time is not None:
+        lead = (not_after - renewal_time).total_seconds() / 86400
+        if lead > 0:
+            return lead
+
+    if not_before is not None:
+        lifetime = (not_after - not_before).total_seconds() / 86400
+        if lifetime > 0:
+            return lifetime * DEFAULT_RENEW_FRACTION
+
+    return None
+
+
+def expiry_thresholds(lead_days: float | None) -> tuple[float, float]:
+    """(warn_days, crit_days), scaled to the renewal lead time and capped."""
+    if lead_days is None:
+        return WARN_DAYS, CRIT_DAYS
+    return (
+        min(WARN_DAYS, lead_days * WARN_LEAD_FRACTION),
+        min(CRIT_DAYS, lead_days * CRIT_LEAD_FRACTION),
+    )
 
 
 def not_ready_detail(condition: dict) -> str:
@@ -246,8 +301,11 @@ def issuer_line(obj: dict, prefix: str, kind: str, namespaced: bool) -> str:
     if not condition:
         return f"2 {service} - CRIT: {kind} {key} - no Ready condition reported yet"
 
-    state, label = ready_state(condition)
-    return f"{state} {service} - {label}: {kind} {key} - {not_ready_detail(condition)}"
+    state = ready_state(condition)
+    return (
+        f"{state} {service} - {STATE_LABELS[state]}: {kind} {key} - "
+        f"{not_ready_detail(condition)}"
+    )
 
 
 def certificate_line(certificate: dict, now: datetime) -> str:
@@ -269,24 +327,48 @@ def certificate_line(certificate: dict, now: datetime) -> str:
     condition = ready_condition(certificate)
     is_ready = condition.get("status") == "True"
 
-    not_after = parse_timestamp(status.get("notAfter", ""))
-    renewal_time = parse_timestamp(status.get("renewalTime", ""))
+    not_after = parse_timestamp(status.get("notAfter"))
+    not_before = parse_timestamp(status.get("notBefore"))
+    renewal_time = parse_timestamp(status.get("renewalTime"))
+
+    # Expiry is judged independently of readiness, then combined below, so that
+    # neither can mask the other.
+    expiry_state = 0
 
     if not_after is None:
+        # No levels in the perfdata: the state is set explicitly above, the
+        # thresholds differ per certificate, and CheckMK reads perfdata levels
+        # as upper bounds, which would draw a healthy cert as over both lines.
         perf = "-"
     else:
         days = (not_after - now).total_seconds() / 86400
-        perf = f"days_remaining={days:.2f};{WARN_DAYS};{CRIT_DAYS}"
+        perf = f"days_remaining={days:.2f}"
+
+        warn_days, crit_days = expiry_thresholds(
+            renewal_lead_days(not_after, not_before, renewal_time)
+        )
+        if days < crit_days:
+            expiry_state = 2
+        elif days < warn_days:
+            expiry_state = 1
+
         if days < 0:
             expiry_detail = f"EXPIRED {abs(days):.1f}d ago (notAfter {status['notAfter']})"
         else:
             expiry_detail = f"expires {status['notAfter']} ({days:.1f}d remaining)"
+        if expiry_state:
+            expiry_detail += f", alerts below {warn_days:.1f}d/{crit_days:.1f}d"
 
-    # Not Ready outranks everything else: the stored secret may be absent or stale,
-    # whatever its embedded expiry says.
+    # Not Ready outranks a healthy expiry: the stored secret may be absent or
+    # stale, whatever its embedded dates say. But it must never hide a bad one -
+    # Ready=Unknown only warns, so an expired certificate would otherwise stay
+    # WARN. Report whichever of the two is worse.
     if not is_ready:
-        state, label = ready_state(condition)
-        return f"{state} {service} {perf} {label}: {key} - {not_ready_detail(condition)} - {context}"
+        state = max(ready_state(condition), expiry_state)
+        detail = not_ready_detail(condition)
+        if expiry_state:
+            detail += f" - {expiry_detail}"
+        return f"{state} {service} {perf} {STATE_LABELS[state]}: {key} - {detail} - {context}"
 
     if not_after is None:
         return (
@@ -294,11 +376,11 @@ def certificate_line(certificate: dict, now: datetime) -> str:
             f"status.notAfter is missing or unparseable - {context}"
         )
 
-    if days < CRIT_DAYS:
-        return f"2 {service} {perf} CRIT: {key} - {expiry_detail} - {context}"
-
-    if days < WARN_DAYS:
-        return f"1 {service} {perf} WARN: {key} - {expiry_detail} - {context}"
+    if expiry_state:
+        return (
+            f"{expiry_state} {service} {perf} {STATE_LABELS[expiry_state]}: "
+            f"{key} - {expiry_detail} - {context}"
+        )
 
     # Ready and not near expiry, but cert-manager scheduled renewal well before
     # now and it still has not completed. Caught early, while there is still
