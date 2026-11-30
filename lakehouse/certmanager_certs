@@ -9,10 +9,15 @@ Make executable: chmod +x /usr/lib/check_mk_agent/local/certmanager_certs
 Emits one service per object, like statefulset_checker. cert-manager object names
 are stable (unlike Job names), so discovered services do not accumulate.
 
-Each of the three kinds also gets an always-present roll-up service carrying the
-object count. Those roll-ups do not alert on object health - the per-object
-services do that, so a broken certificate is not notified twice. They exist so a
-failed kubectl query is always visible on a service that never disappears.
+Each of the three kinds also gets an always-present roll-up service. It carries
+the object counts and reports the WORST state of that kind's objects, naming the
+ones that are not OK. A roll-up has to do this: CheckMK only monitors services
+that service discovery has found, so an object created after the last discovery
+has no service of its own and its failure would otherwise alert nowhere. The
+roll-up is discovered even on a cluster with no objects, so it is always there to
+catch that. The cost is that a failing object can notify twice (its own service
+and the roll-up); route notifications for one of the two if that is unwanted.
+The roll-ups also report a failed kubectl query as UNKNOWN.
 
 cert-manager starts renewing a Certificate at spec.renewBefore, which defaults
 to a third of its lifetime - 30 days before expiry for a 90 day Let's Encrypt
@@ -63,6 +68,15 @@ CRIT_LEAD_FRACTION = 0.25
 DEFAULT_RENEW_FRACTION = 1 / 3
 
 STATE_LABELS = {0: "OK", 1: "WARN", 2: "CRIT", 3: "UNKNOWN"}
+
+# Ranking used to pick a roll-up's state from its objects, worst last. UNKNOWN
+# outranks WARN (a check that cannot tell is worse than one that knows it is
+# degraded) but not CRIT, matching CheckMK's own state aggregation.
+SEVERITY = {0: 0, 1: 1, 3: 2, 2: 3}
+
+# Cap on object names listed in a roll-up, so a cluster-wide failure cannot grow
+# the line without bound.
+MAX_LISTED = 5
 
 # status.renewalTime is when cert-manager schedules renewal to *start*, not a
 # deadline for it to have finished. Issuance takes time (ACME especially), so
@@ -420,12 +434,67 @@ def guarded(render, obj: object, prefix: str, namespaced: bool) -> str:
         return f"3 {service_name(prefix, key)} - UNKNOWN: {key} - check error - {detail}"
 
 
-def rollup(service: str, items: list[dict] | None, error: str | None, label: str) -> None:
+def line_state(line: str) -> int:
+    # Every service line, including guarded() fallbacks, starts with its CheckMK
+    # state digit. Anything unparseable is treated as UNKNOWN rather than OK.
+    try:
+        state = int(line.split(" ", 1)[0])
+    except ValueError:
+        return 3
+    return state if state in STATE_LABELS else 3
+
+
+def render_all(items: list[dict] | None, render, prefix: str, namespaced: bool) -> list[tuple[str, str]]:
+    """(object key, service line) for every object, in a stable order."""
+    return [
+        (object_key(obj, namespaced), guarded(render, obj, prefix, namespaced))
+        for obj in sorted(items or [], key=sort_key)
+    ]
+
+
+def rollup(
+    service: str,
+    rendered: list[tuple[str, str]],
+    error: str | None,
+    label: str,
+) -> None:
+    """
+    Persistent per-kind service. Reports the worst state among the objects so a
+    failure is never invisible just because its own service was not discovered.
+    """
     if error is not None:
         print(f"3 {service} - UNKNOWN: {error}")
         return
-    count = len(items or [])
-    print(f"0 {service} count={count} OK: {count} {label} checked")
+
+    counts = {0: 0, 1: 0, 2: 0, 3: 0}
+    problems: list[tuple[int, str]] = []
+    for key, line in rendered:
+        state = line_state(line)
+        counts[state] += 1
+        if state:
+            problems.append((state, key))
+
+    total = len(rendered)
+    perf = (
+        f"count={total}|ok={counts[0]}|warn={counts[1]}"
+        f"|crit={counts[2]}|unknown={counts[3]}"
+    )
+
+    if not problems:
+        print(f"0 {service} {perf} OK: {total} {label} checked")
+        return
+
+    state = max((s for s, _ in problems), key=SEVERITY.__getitem__)
+    problems.sort(key=lambda item: (-SEVERITY[item[0]], item[1]))
+
+    listed = [f"{key} ({STATE_LABELS[s]})" for s, key in problems[:MAX_LISTED]]
+    if len(problems) > MAX_LISTED:
+        listed.append(f"... and {len(problems) - MAX_LISTED} more")
+
+    print(
+        f"{state} {service} {perf} {STATE_LABELS[state]}: "
+        f"{len(problems)} of {total} {label} not OK: " + clean(", ".join(listed))
+    )
 
 
 def main() -> None:
@@ -438,29 +507,35 @@ def main() -> None:
         CLUSTERISSUERS, deadline, namespaced=False
     )
 
-    rollup("Certmanager_Certs", certificates, cert_error, "certificate(s)")
-    rollup("Certmanager_Issuers", issuers, issuer_error, "issuer(s)")
-    rollup("Certmanager_ClusterIssuers", clusterissuers, clusterissuer_error, "clusterissuer(s)")
+    certs = render_all(
+        certificates, lambda obj: certificate_line(obj, now), "Certmanager_Cert_", True
+    )
+    issuer_lines = render_all(
+        issuers,
+        lambda obj: issuer_line(obj, "Certmanager_Issuer_", "Issuer", namespaced=True),
+        "Certmanager_Issuer_",
+        True,
+    )
+    clusterissuer_lines = render_all(
+        clusterissuers,
+        lambda obj: issuer_line(
+            obj, "Certmanager_ClusterIssuer_", "ClusterIssuer", namespaced=False
+        ),
+        "Certmanager_ClusterIssuer_",
+        False,
+    )
 
-    for certificate in sorted(certificates or [], key=sort_key):
-        print(guarded(
-            lambda obj: certificate_line(obj, now),
-            certificate, "Certmanager_Cert_", True,
-        ))
+    rollup("Certmanager_Certs", certs, cert_error, "certificate(s)")
+    rollup("Certmanager_Issuers", issuer_lines, issuer_error, "issuer(s)")
+    rollup(
+        "Certmanager_ClusterIssuers",
+        clusterissuer_lines,
+        clusterissuer_error,
+        "clusterissuer(s)",
+    )
 
-    for issuer in sorted(issuers or [], key=sort_key):
-        print(guarded(
-            lambda obj: issuer_line(obj, "Certmanager_Issuer_", "Issuer", namespaced=True),
-            issuer, "Certmanager_Issuer_", True,
-        ))
-
-    for clusterissuer in sorted(clusterissuers or [], key=sort_key):
-        print(guarded(
-            lambda obj: issuer_line(
-                obj, "Certmanager_ClusterIssuer_", "ClusterIssuer", namespaced=False
-            ),
-            clusterissuer, "Certmanager_ClusterIssuer_", False,
-        ))
+    for _, line in certs + issuer_lines + clusterissuer_lines:
+        print(line)
 
 
 if __name__ == "__main__":
