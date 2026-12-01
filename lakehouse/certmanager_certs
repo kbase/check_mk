@@ -1,0 +1,542 @@
+#!/usr/bin/env python3
+
+"""
+CheckMK local check: cert-manager Certificate, Issuer and ClusterIssuer health
+
+Deploy to: /usr/lib/check_mk_agent/local/certmanager_certs
+Make executable: chmod +x /usr/lib/check_mk_agent/local/certmanager_certs
+
+Emits one service per object, like statefulset_checker. cert-manager object names
+are stable (unlike Job names), so discovered services do not accumulate.
+
+Each of the three kinds also gets an always-present roll-up service. It carries
+the object counts and reports the WORST state of that kind's objects, naming the
+ones that are not OK. A roll-up has to do this: CheckMK only monitors services
+that service discovery has found, so an object created after the last discovery
+has no service of its own and its failure would otherwise alert nowhere. The
+roll-up is discovered even on a cluster with no objects, so it is always there to
+catch that. The cost is that a failing object can notify twice (its own service
+and the roll-up); route notifications for one of the two if that is unwanted.
+The roll-ups also report a failed kubectl query as UNKNOWN.
+
+cert-manager starts renewing a Certificate at spec.renewBefore, which defaults
+to a third of its lifetime - 30 days before expiry for a 90 day Let's Encrypt
+cert. The expiry thresholds are therefore set relative to that lead time, so
+they only fire once an automatic renewal should already have happened: an alert
+here means renewal is stuck, not that the certificate is merely getting old.
+
+The lead time is read from status.renewalTime (which reflects renewBefore),
+falling back to a third of notAfter - notBefore, and finally to the fixed
+WARN_DAYS/CRIT_DAYS. Those fixed values also act as a ceiling, so a 90 day cert
+behaves exactly as before while a 7 or 30 day cert no longer alerts permanently.
+
+Status mapping:
+  0 (OK)      - object is Ready, and for Certificates not close to expiring
+  1 (WARN)    - Certificate is near expiry, its renewal is overdue, or Ready=Unknown
+  2 (CRIT)    - Ready=False on any kind, or a Certificate expired/critically near expiry
+  3 (UNKNOWN) - kubectl/parse error, or a Ready Certificate with no usable notAfter
+
+A Certificate that is not Ready reports the worse of its readiness state and its
+expiry state, so an expired certificate is CRIT even while Ready is merely Unknown.
+"""
+
+import json
+import subprocess
+import time
+from datetime import datetime, timezone
+
+KUBECTL = ["microk8s", "kubectl"]
+
+# Fully qualified so these cannot be resolved to certificates.k8s.io or to the
+# pre-1.0 certmanager.k8s.io group on an older cluster.
+CERTIFICATES = "certificates.cert-manager.io"
+ISSUERS = "issuers.cert-manager.io"
+CLUSTERISSUERS = "clusterissuers.cert-manager.io"
+
+# Ceilings for the expiry thresholds, and the values used when a certificate's
+# renewal lead time cannot be determined.
+WARN_DAYS = 14
+CRIT_DAYS = 7
+
+# Where, as a fraction of the renewal lead time, the expiry alerts start. Both
+# sit below 1.0 so they fire only after renewal should have begun. At 0.5/0.25
+# a default 90 day cert (30 day lead) is capped to the 14/7 day ceilings above.
+WARN_LEAD_FRACTION = 0.5
+CRIT_LEAD_FRACTION = 0.25
+
+# cert-manager's default: renew when a third of the lifetime remains.
+DEFAULT_RENEW_FRACTION = 1 / 3
+
+STATE_LABELS = {0: "OK", 1: "WARN", 2: "CRIT", 3: "UNKNOWN"}
+
+# Ranking used to pick a roll-up's state from its objects, worst last. UNKNOWN
+# outranks WARN (a check that cannot tell is worse than one that knows it is
+# degraded) but not CRIT, matching CheckMK's own state aggregation.
+SEVERITY = {0: 0, 1: 1, 3: 2, 2: 3}
+
+# Cap on object names listed in a roll-up, so a cluster-wide failure cannot grow
+# the line without bound.
+MAX_LISTED = 5
+
+# status.renewalTime is when cert-manager schedules renewal to *start*, not a
+# deadline for it to have finished. Issuance takes time (ACME especially), so
+# warn only once renewal is this far past due; without the grace period a
+# renewal that began a second ago already reports "overdue by 0.0d".
+RENEWAL_GRACE_DAYS = 2
+
+# Budget shared across all three kubectl calls, not per call. A per-call
+# timeout lets a hanging API server cost 3x that, which would blow through
+# CheckMK's 60s agent timeout and fail the whole host's fetch - every service
+# on it goes stale, and the UNKNOWN this check meant to report never arrives.
+# If these queries are ever slow enough to need longer, run the check cached
+# via local/<interval>/ rather than raising this.
+TOTAL_TIMEOUT_SECONDS = 30
+
+# cert-manager messages can be long (ACME order errors especially), and the
+# service detail is a single line in the CheckMK UI.
+MAX_MESSAGE = 200
+
+
+def clean(text: str) -> str:
+    # '|' separates perfdata from plugin output in CheckMK, so keep it out of the detail.
+    text = text.replace("\n", " ").replace("|", "/").strip()
+    if len(text) > MAX_MESSAGE:
+        text = text[: MAX_MESSAGE - 3] + "..."
+    return text
+
+
+def kubectl_json(
+    resource: str, deadline: float, namespaced: bool = True
+) -> tuple[list[dict] | None, str | None]:
+    """
+    Returns (items, None) on success or (None, error) on failure. Each kind is
+    fetched independently so one missing or broken resource does not hide the
+    others - a cluster can legitimately have ClusterIssuers but no Issuers.
+
+    `deadline` is a time.monotonic() value shared by every call, so the three
+    queries together cannot outlast TOTAL_TIMEOUT_SECONDS.
+    """
+    args = KUBECTL + ["get", resource]
+    if namespaced:
+        args.append("-A")
+    args += ["-o", "json"]
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None, (
+            f"skipped - the {TOTAL_TIMEOUT_SECONDS}s budget shared by all "
+            f"kubectl calls was already spent"
+        )
+
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=remaining)
+    except OSError as exc:
+        return None, f"failed to execute kubectl - {exc}"
+    except subprocess.TimeoutExpired:
+        return None, (
+            f"kubectl timed out after {remaining:.1f}s "
+            f"(of {TOTAL_TIMEOUT_SECONDS}s shared budget)"
+        )
+
+    if result.returncode != 0:
+        stderr = clean(result.stderr)
+        # kubectl's wording for "this CRD is not installed". Called out separately
+        # because it means cert-manager is gone, not that the cluster is unreachable.
+        if (
+            "doesn't have a resource type" in stderr
+            or "server could not find the requested resource" in stderr
+        ):
+            return None, f"{resource} not found - is cert-manager installed? - {stderr}"
+        return None, f"kubectl error - {stderr}"
+
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        return None, f"JSON parse error - {exc}"
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        return None, "unexpected kubectl JSON shape"
+
+    return payload["items"], None
+
+
+def service_name(prefix: str, key: str) -> str:
+    # namespace/name are DNS-1123 labels (lowercase alphanumeric and '-' only),
+    # so '_' is safe as a separator without colliding with '-' in the original names.
+    return prefix + key.replace("/", "_")
+
+
+def metadata_of(obj: object) -> dict:
+    meta = obj.get("metadata") if isinstance(obj, dict) else None
+    return meta if isinstance(meta, dict) else {}
+
+
+def object_key(obj: object, namespaced: bool) -> str:
+    meta = metadata_of(obj)
+    name = str(meta.get("name") or "unknown")
+    if not namespaced:
+        return name
+    return f"{str(meta.get('namespace') or 'unknown')}/{name}"
+
+
+def sort_key(obj: object) -> tuple[str, str]:
+    # str() keeps sorted() from raising if the API ever hands back a non-string.
+    meta = metadata_of(obj)
+    return str(meta.get("namespace") or ""), str(meta.get("name") or "")
+
+
+def parse_timestamp(value: object) -> datetime | None:
+    # Anything that is not a non-empty string is unusable; returning None sends
+    # the caller down its "no usable timestamp" path instead of raising
+    # AttributeError on .replace below.
+    if not isinstance(value, str) or not value:
+        return None
+
+    # Kubernetes emits RFC3339 with a literal 'Z', which fromisoformat only
+    # accepts from Python 3.11 on, so normalise it for a 3.10 agent. (The
+    # X | None hints already require 3.10+, as in statefulset_checker.)
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+    # RFC3339 always carries an offset, but a hand-edited status might not.
+    # A naive datetime would raise TypeError when subtracted from the aware
+    # `now`, so assume UTC - which is what the API server writes.
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+
+    return parsed
+
+
+def condition_by_type(obj: dict, wanted: str) -> dict:
+    for condition in (obj.get("status") or {}).get("conditions") or []:
+        if isinstance(condition, dict) and condition.get("type") == wanted:
+            return condition
+    return {}
+
+
+def ready_condition(obj: dict) -> dict:
+    """
+    The Ready condition, rewritten to a stale marker when it predates the
+    current spec. After a spec change the controller may not have reconciled
+    yet, and the old Ready=True would otherwise report OK for the new spec.
+    """
+    condition = condition_by_type(obj, "Ready")
+    if not condition:
+        return {}
+
+    observed_generation = condition.get("observedGeneration")
+    generation = (obj.get("metadata") or {}).get("generation")
+
+    # isinstance covers the field being absent (None), keeping compatibility
+    # with conditions that omit observedGeneration, and guards a non-integer
+    # that would raise TypeError on the comparison.
+    if (
+        isinstance(observed_generation, int)
+        and isinstance(generation, int)
+        and observed_generation < generation
+    ):
+        return {
+            **condition,
+            "status": "Unknown",
+            "reason": "StaleReadyCondition",
+            "message": (
+                f"controller has not observed generation {generation} yet "
+                f"(Ready condition is for generation {observed_generation})"
+            ),
+        }
+
+    return condition
+
+
+def ready_state(condition: dict) -> int:
+    """
+    CheckMK state for a condition that is not Ready=True. Unknown - which
+    covers a stale condition the controller has not reconciled yet - is
+    indeterminate rather than failed, and usually clears within seconds, so it
+    warns. An explicit Ready=False is a real failure and stays critical.
+    """
+    if condition.get("status") == "Unknown":
+        return 1
+    return 2
+
+
+def renewal_lead_days(
+    not_after: datetime, not_before: datetime | None, renewal_time: datetime | None
+) -> float | None:
+    """
+    How many days before expiry cert-manager starts renewing, or None if it
+    cannot be worked out. status.renewalTime is preferred because it already
+    reflects a custom spec.renewBefore.
+    """
+    if renewal_time is not None:
+        lead = (not_after - renewal_time).total_seconds() / 86400
+        if lead > 0:
+            return lead
+
+    if not_before is not None:
+        lifetime = (not_after - not_before).total_seconds() / 86400
+        if lifetime > 0:
+            return lifetime * DEFAULT_RENEW_FRACTION
+
+    return None
+
+
+def expiry_thresholds(lead_days: float | None) -> tuple[float, float]:
+    """(warn_days, crit_days), scaled to the renewal lead time and capped."""
+    if lead_days is None:
+        return WARN_DAYS, CRIT_DAYS
+    return (
+        min(WARN_DAYS, lead_days * WARN_LEAD_FRACTION),
+        min(CRIT_DAYS, lead_days * CRIT_LEAD_FRACTION),
+    )
+
+
+def not_ready_detail(condition: dict) -> str:
+    reason = condition.get("reason") or "Unknown"
+    message = clean(condition.get("message") or "")
+    detail = f"not ready ({reason})"
+    if message:
+        detail += f" - {message}"
+    return detail
+
+
+def issuer_line(obj: dict, prefix: str, kind: str, namespaced: bool) -> str:
+    key = object_key(obj, namespaced)
+    service = service_name(prefix, key)
+    condition = ready_condition(obj)
+
+    if condition.get("status") == "True":
+        return f"0 {service} - OK: {kind} {key} - ready"
+
+    # An Issuer with no Ready condition at all has not been reconciled yet,
+    # which is still a broken issuer from a certificate's point of view.
+    if not condition:
+        return f"2 {service} - CRIT: {kind} {key} - no Ready condition reported yet"
+
+    state = ready_state(condition)
+    return (
+        f"{state} {service} - {STATE_LABELS[state]}: {kind} {key} - "
+        f"{not_ready_detail(condition)}"
+    )
+
+
+def certificate_line(certificate: dict, now: datetime) -> str:
+    spec = certificate.get("spec") or {}
+    status = certificate.get("status") or {}
+
+    key = object_key(certificate, namespaced=True)
+    service = service_name("Certmanager_Cert_", key)
+
+    issuer_ref = spec.get("issuerRef") or {}
+    issuer = issuer_ref.get("name", "unknown")
+    issuer_kind = issuer_ref.get("kind", "Issuer")
+    # spec.secretName is omitted rather than printed: it tripped CodeQL's
+    # clear-text-logging rule, and the Certificate's own namespace/name already
+    # identifies it. Print it instead if that alert is dismissed as a false
+    # positive - a Secret's name is not itself sensitive.
+    context = f"{issuer_kind}: {issuer}"
+
+    condition = ready_condition(certificate)
+    is_ready = condition.get("status") == "True"
+
+    not_after = parse_timestamp(status.get("notAfter"))
+    not_before = parse_timestamp(status.get("notBefore"))
+    renewal_time = parse_timestamp(status.get("renewalTime"))
+
+    # Expiry is judged independently of readiness, then combined below, so that
+    # neither can mask the other.
+    expiry_state = 0
+
+    if not_after is None:
+        # No levels in the perfdata: the state is set explicitly above, the
+        # thresholds differ per certificate, and CheckMK reads perfdata levels
+        # as upper bounds, which would draw a healthy cert as over both lines.
+        perf = "-"
+    else:
+        days = (not_after - now).total_seconds() / 86400
+        perf = f"days_remaining={days:.2f}"
+
+        warn_days, crit_days = expiry_thresholds(
+            renewal_lead_days(not_after, not_before, renewal_time)
+        )
+        if days < crit_days:
+            expiry_state = 2
+        elif days < warn_days:
+            expiry_state = 1
+
+        if days < 0:
+            expiry_detail = f"EXPIRED {abs(days):.1f}d ago (notAfter {status['notAfter']})"
+        else:
+            expiry_detail = f"expires {status['notAfter']} ({days:.1f}d remaining)"
+        if expiry_state:
+            expiry_detail += f", alerts below {warn_days:.1f}d/{crit_days:.1f}d"
+
+    # Not Ready outranks a healthy expiry: the stored secret may be absent or
+    # stale, whatever its embedded dates say. But it must never hide a bad one -
+    # Ready=Unknown only warns, so an expired certificate would otherwise stay
+    # WARN. Report whichever of the two is worse.
+    if not is_ready:
+        state = max(ready_state(condition), expiry_state)
+        detail = not_ready_detail(condition)
+        if expiry_state:
+            detail += f" - {expiry_detail}"
+        return f"{state} {service} {perf} {STATE_LABELS[state]}: {key} - {detail} - {context}"
+
+    if not_after is None:
+        return (
+            f"3 {service} {perf} UNKNOWN: {key} - ready but "
+            f"status.notAfter is missing or unparseable - {context}"
+        )
+
+    if expiry_state:
+        return (
+            f"{expiry_state} {service} {perf} {STATE_LABELS[expiry_state]}: "
+            f"{key} - {expiry_detail} - {context}"
+        )
+
+    # Ready and not near expiry, but cert-manager scheduled renewal well before
+    # now and it still has not completed. Caught early, while there is still
+    # plenty of validity left.
+    #
+    # Deliberately NOT suppressed while Issuing=True: RENEWAL_GRACE_DAYS already
+    # covers a renewal that is healthily in progress, and a DNS-01 challenge
+    # that never completes leaves Issuing=True indefinitely. Skipping those
+    # would hide a stuck renewal until the expiry thresholds caught it, roughly
+    # 16 days later for a 90 day certificate.
+    if renewal_time is not None:
+        overdue = (now - renewal_time).total_seconds() / 86400
+        if overdue > RENEWAL_GRACE_DAYS:
+            return (
+                f"1 {service} {perf} WARN: {key} - renewal overdue by "
+                f"{overdue:.1f}d (due {status['renewalTime']}, grace "
+                f"{RENEWAL_GRACE_DAYS}d) - {expiry_detail} - {context}"
+            )
+
+    return f"0 {service} {perf} OK: {key} - ready, {expiry_detail} - {context}"
+
+
+def guarded(render, obj: object, prefix: str, namespaced: bool) -> str:
+    """
+    Render one object's service line, degrading to UNKNOWN for that object
+    alone. Without this an unexpected error anywhere in the rendering kills the
+    script, and every cert-manager service on the host drops out at once.
+    """
+    try:
+        return render(obj)
+    except Exception as exc:  # noqa: BLE001 - deliberately total
+        try:
+            key = object_key(obj, namespaced)
+        except Exception:  # noqa: BLE001
+            key = "unknown"
+        detail = clean(f"{type(exc).__name__}: {exc}")
+        return f"3 {service_name(prefix, key)} - UNKNOWN: {key} - check error - {detail}"
+
+
+def line_state(line: str) -> int:
+    # Every service line, including guarded() fallbacks, starts with its CheckMK
+    # state digit. Anything unparseable is treated as UNKNOWN rather than OK.
+    try:
+        state = int(line.split(" ", 1)[0])
+    except ValueError:
+        return 3
+    return state if state in STATE_LABELS else 3
+
+
+def render_all(items: list[dict] | None, render, prefix: str, namespaced: bool) -> list[tuple[str, str]]:
+    """(object key, service line) for every object, in a stable order."""
+    return [
+        (object_key(obj, namespaced), guarded(render, obj, prefix, namespaced))
+        for obj in sorted(items or [], key=sort_key)
+    ]
+
+
+def rollup(
+    service: str,
+    rendered: list[tuple[str, str]],
+    error: str | None,
+    label: str,
+) -> None:
+    """
+    Persistent per-kind service. Reports the worst state among the objects so a
+    failure is never invisible just because its own service was not discovered.
+    """
+    if error is not None:
+        print(f"3 {service} - UNKNOWN: {error}")
+        return
+
+    counts = {0: 0, 1: 0, 2: 0, 3: 0}
+    problems: list[tuple[int, str]] = []
+    for key, line in rendered:
+        state = line_state(line)
+        counts[state] += 1
+        if state:
+            problems.append((state, key))
+
+    total = len(rendered)
+    perf = (
+        f"count={total}|ok={counts[0]}|warn={counts[1]}"
+        f"|crit={counts[2]}|unknown={counts[3]}"
+    )
+
+    if not problems:
+        print(f"0 {service} {perf} OK: {total} {label} checked")
+        return
+
+    state = max((s for s, _ in problems), key=SEVERITY.__getitem__)
+    problems.sort(key=lambda item: (-SEVERITY[item[0]], item[1]))
+
+    listed = [f"{key} ({STATE_LABELS[s]})" for s, key in problems[:MAX_LISTED]]
+    if len(problems) > MAX_LISTED:
+        listed.append(f"... and {len(problems) - MAX_LISTED} more")
+
+    print(
+        f"{state} {service} {perf} {STATE_LABELS[state]}: "
+        f"{len(problems)} of {total} {label} not OK: " + clean(", ".join(listed))
+    )
+
+
+def main() -> None:
+    now = datetime.now(timezone.utc)
+
+    deadline = time.monotonic() + TOTAL_TIMEOUT_SECONDS
+    certificates, cert_error = kubectl_json(CERTIFICATES, deadline)
+    issuers, issuer_error = kubectl_json(ISSUERS, deadline)
+    clusterissuers, clusterissuer_error = kubectl_json(
+        CLUSTERISSUERS, deadline, namespaced=False
+    )
+
+    certs = render_all(
+        certificates, lambda obj: certificate_line(obj, now), "Certmanager_Cert_", True
+    )
+    issuer_lines = render_all(
+        issuers,
+        lambda obj: issuer_line(obj, "Certmanager_Issuer_", "Issuer", namespaced=True),
+        "Certmanager_Issuer_",
+        True,
+    )
+    clusterissuer_lines = render_all(
+        clusterissuers,
+        lambda obj: issuer_line(
+            obj, "Certmanager_ClusterIssuer_", "ClusterIssuer", namespaced=False
+        ),
+        "Certmanager_ClusterIssuer_",
+        False,
+    )
+
+    rollup("Certmanager_Certs", certs, cert_error, "certificate(s)")
+    rollup("Certmanager_Issuers", issuer_lines, issuer_error, "issuer(s)")
+    rollup(
+        "Certmanager_ClusterIssuers",
+        clusterissuer_lines,
+        clusterissuer_error,
+        "clusterissuer(s)",
+    )
+
+    for _, line in certs + issuer_lines + clusterissuer_lines:
+        print(line)
+
+
+if __name__ == "__main__":
+    main()
