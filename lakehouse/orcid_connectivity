@@ -25,10 +25,13 @@ Status mapping:
 import re
 import socket
 import ssl
+import time
 
 HOST = "orcid.org"
+PORT = 443
 ATTEMPTS = 5
-TIMEOUT = 5  # seconds, per network operation
+TIMEOUT = 5  # seconds, for one whole attempt
+MAX_HEADER_BYTES = 65536
 SERVICE = "ORCID_Connectivity"
 
 REQUEST = (
@@ -38,19 +41,44 @@ REQUEST = (
 
 
 def resolve() -> list[str]:
-    infos = socket.getaddrinfo(HOST, 443, socket.AF_INET, socket.SOCK_STREAM)
+    infos = socket.getaddrinfo(HOST, PORT, socket.AF_INET, socket.SOCK_STREAM)
     return sorted({info[4][0] for info in infos})
 
 
 def probe(ip: str, context: ssl.SSLContext) -> str:
-    """Return the Cloudflare data center that answered; raise OSError on failure."""
-    with socket.create_connection((ip, 443), timeout=TIMEOUT) as raw:
+    """Return the Cloudflare data center that answered; raise OSError on failure.
+
+    Any valid HTTP status counts as reachable. Reading stops at the end of the
+    response headers, so the result never depends on how the connection closes.
+    """
+    deadline = time.monotonic() + TIMEOUT
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("timed out")
+        return left
+
+    with socket.create_connection((ip, PORT), timeout=remaining()) as raw:
+        raw.settimeout(remaining())
         with context.wrap_socket(raw, server_hostname=HOST) as conn:
+            conn.settimeout(remaining())
             conn.sendall(REQUEST)
-            body = b""
-            while chunk := conn.recv(4096):
-                body += chunk
-    match = re.search(rb"^colo=(\w+)", body, re.MULTILINE)
+            reply = b""
+            while b"\r\n\r\n" not in reply:
+                if len(reply) > MAX_HEADER_BYTES:
+                    raise OSError("HTTP headers too large")
+                conn.settimeout(remaining())
+                chunk = conn.recv(4096)
+                if not chunk:
+                    raise OSError("connection closed before a full HTTP response")
+                reply += chunk
+
+    headers = reply.split(b"\r\n\r\n", 1)[0]
+    if not re.match(rb"HTTP/1\.[01] [1-5]\d\d(?: |\r\n|$)", headers):
+        raise OSError("reply was not valid HTTP")
+    # Cloudflare ends the CF-RAY header with the data center, e.g. "...-ORD".
+    match = re.search(rb"^cf-ray:[^\r\n]*-(\w+)", headers, re.MULTILINE | re.IGNORECASE)
     return match.group(1).decode() if match else "unknown"
 
 
