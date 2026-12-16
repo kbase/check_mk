@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""
+CheckMK local check: can this host reach ORCID? (DEVOPS-3077)
+
+Deploy to: /usr/lib/check_mk_agent/local/300/orcid_connectivity
+Make executable: chmod +x /usr/lib/check_mk_agent/local/300/orcid_connectivity
+(the 300 directory makes the agent run it in the background every 5 minutes)
+
+On 2026-12-15 ORCID logins failed because connections to ORCID's Cloudflare
+addresses were intermittently timing out. This tries every IPv4 address for
+orcid.org several times. Each address is tested separately because a client
+that falls back to the other address hides a bad one.
+
+It only tests the network path from the host it runs on, so run it on a host
+that shares auth2's outbound path. It does not test ORCID or KBase logins.
+
+The detail line names the Cloudflare data center (colo) that answered.
+
+Status mapping:
+  0 (OK)      - at most one failed attempt
+  1 (WARN)    - two or more failed attempts
+  2 (CRIT)    - at least half of the attempts failed, or DNS lookup failed
+"""
+
+import re
+import socket
+import ssl
+
+HOST = "orcid.org"
+ATTEMPTS = 5
+TIMEOUT = 5  # seconds, per network operation
+SERVICE = "ORCID_Connectivity"
+
+REQUEST = (
+    f"GET /cdn-cgi/trace HTTP/1.1\r\nHost: {HOST}\r\n"
+    "User-Agent: checkmk-local-check\r\nConnection: close\r\n\r\n"
+).encode()
+
+
+def resolve() -> list[str]:
+    infos = socket.getaddrinfo(HOST, 443, socket.AF_INET, socket.SOCK_STREAM)
+    return sorted({info[4][0] for info in infos})
+
+
+def probe(ip: str, context: ssl.SSLContext) -> str:
+    """Return the Cloudflare data center that answered; raise OSError on failure."""
+    with socket.create_connection((ip, 443), timeout=TIMEOUT) as raw:
+        with context.wrap_socket(raw, server_hostname=HOST) as conn:
+            conn.sendall(REQUEST)
+            body = b""
+            while chunk := conn.recv(4096):
+                body += chunk
+    match = re.search(rb"^colo=(\w+)", body, re.MULTILINE)
+    return match.group(1).decode() if match else "unknown"
+
+
+def main() -> None:
+    try:
+        ips = resolve()
+    except OSError as exc:
+        print(f"2 {SERVICE} - CRIT: DNS lookup for {HOST} failed - {exc}")
+        return
+
+    context = ssl.create_default_context()
+    colos = set()
+    details = []
+    failed = 0
+
+    for ip in ips:
+        errors = []
+        for _ in range(ATTEMPTS):
+            try:
+                colos.add(probe(ip, context))
+            except OSError as exc:
+                errors.append(str(exc) or type(exc).__name__)
+        failed += len(errors)
+        detail = f"{ip} {len(errors)}/{ATTEMPTS} failed"
+        if errors:
+            detail += f" (last: {errors[-1]})"
+        details.append(detail)
+
+    total = ATTEMPTS * len(ips)
+    if failed * 2 >= total:
+        state, label = 2, "CRIT"
+    elif failed >= 2:
+        state, label = 1, "WARN"
+    else:
+        state, label = 0, "OK"
+
+    colo = ",".join(sorted(colos)) or "none"
+    print(
+        f"{state} {SERVICE} failed={failed} "
+        f"{label}: {failed} of {total} attempts failed, colo {colo}; {'; '.join(details)}"
+    )
+
+
+if __name__ == "__main__":
+    main()
