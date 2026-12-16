@@ -62,6 +62,7 @@ def main() -> None:
         return
 
     context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     colos = set()
     details = []
     failed = 0
